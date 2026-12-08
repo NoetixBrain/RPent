@@ -27,6 +27,7 @@ import asyncio
 import json
 import threading
 import time
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +83,7 @@ class DashboardServer:
         dashboard_dir = Path(__file__).parent
         self._language = "zh-cn" if language == "zh-cn" else "en"
         self._index_html = (dashboard_dir / "index.html").read_text(encoding="utf-8")
+        self._report_html = (dashboard_dir / "report.html").read_text(encoding="utf-8")
         self._static_dir = dashboard_dir / "static"
         self._app = self._build_app()
         self._server: uvicorn.Server | None = None
@@ -113,13 +115,32 @@ class DashboardServer:
             name="dashboard-static",
         )
 
+        @app.get("/dashboard")
+        def dashboard() -> HTMLResponse:
+            return HTMLResponse(
+                self._index_html.replace("__DASHBOARD_LANGUAGE__", self._language)
+            )
+
+        @app.get("/report")
+        def report_page() -> HTMLResponse:
+            if self._state.task_plan is None:
+                return HTMLResponse(status_code=404)
+            asset_version = sha256(
+                (self._static_dir / "report.css").read_bytes()
+                + (self._static_dir / "report.js").read_bytes()
+            ).hexdigest()[:16]
+            return HTMLResponse(
+                self._report_html.replace(
+                    "__DASHBOARD_LANGUAGE__", self._language
+                ).replace("__REPORT_ASSET_VERSION__", asset_version),
+                headers={"Cache-Control": "no-store"},
+            )
+
         @app.get("/")
         def index() -> HTMLResponse:
-            html = self._index_html.replace(
-                "__DASHBOARD_LANGUAGE__",
-                self._language,
-            )
-            return HTMLResponse(html)
+            if {"replay", "live"} & self._state.dashboard_spec.keys():
+                return report_page()
+            return dashboard()
 
         @app.get("/healthz")
         def healthz() -> JSONResponse:
@@ -127,7 +148,10 @@ class DashboardServer:
 
         @app.get("/api/commands")
         def api_commands() -> JSONResponse:
-            return JSONResponse(self._state.dashboard_spec)
+            spec: dict[str, Any] = {**self._state.dashboard_spec}
+            if self._state.task_plan is not None:
+                spec["task_plan"] = self._state.task_plan.model_dump(mode="json")
+            return JSONResponse(spec)
 
         @app.get("/api/session/config")
         def api_session_config() -> JSONResponse:
@@ -292,19 +316,40 @@ class DashboardServer:
         def api_transcript(since: int = 0) -> JSONResponse:
             return JSONResponse({"events": self._state.events_since(since)})
 
+        @app.get("/api/session/report")
+        def api_execution_report(
+            generation: int | None = None, download: bool = False
+        ) -> JSONResponse:
+            report = self._state.execution_report(generation)
+            if report is None:
+                return JSONResponse(
+                    {"error": "No report for this task"}, status_code=404
+                )
+            headers = {"Cache-Control": "no-store"}
+            if download:
+                headers["Content-Disposition"] = (
+                    'attachment; filename="execution_report.json"'
+                )
+            return JSONResponse(report, headers=headers)
+
         @app.get("/api/session/frame")
-        def api_frame(kind: str) -> Response:
-            frame = self._state.frame(kind)
+        def api_frame(
+            kind: str, generation: int | None = None, index: int | None = None
+        ) -> Response:
+            frame = self._state.frame(kind, generation=generation, index=index)
             if frame is None:
                 return Response(status_code=404)
-            return Response(frame, media_type="image/png")
+            return Response(
+                frame, media_type="image/png", headers={"Cache-Control": "no-store"}
+            )
 
         @app.get("/api/session/video")
         def api_video() -> Response:
-            if not self._state.has_video():
+            path = self._state.available_video_path()
+            if path is None:
                 return Response(status_code=404)
             return FileResponse(
-                self._state.video_path,
+                path,
                 media_type="video/mp4",
                 headers={"Cache-Control": "no-store, max-age=0"},
             )
@@ -335,6 +380,10 @@ class DashboardServer:
                     else:
                         yield f"data: {json.dumps(snapshot)}\n\n"
 
-            return StreamingResponse(gen(), media_type="text/event-stream")
+            return StreamingResponse(
+                gen(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
         return app

@@ -20,7 +20,9 @@ import json
 import re
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -36,6 +38,7 @@ from rpent.dashboard.events import (
     TranscriptEvent,
     UsageEvent,
 )
+from rpent.dashboard.execution_report import ExecutionReport, ExecutionReportTools
 from rpent.dashboard.interaction import (
     DashboardInteractionError,
     DashboardMessage,
@@ -45,10 +48,17 @@ from rpent.dashboard.interaction import (
     UnknownDashboardMessageError,
 )
 from rpent.dashboard.spec import DashboardSpec, TaskSpec
+from rpent.tools.base import iter_tools
 from rpent.utils.logging import get_logger
 from rpent.utils.templates import substitute
 
 if TYPE_CHECKING:
+    from rpent.dashboard.execution_report import (
+        PlanningStep,
+        ReplayReview,
+        SubtaskStatus,
+        TaskPlan,
+    )
     from rpent.session import EnvState, StepRecord
     from rpent.tools.human_in_the_loop import HumanInTheLoopInput
     from rpent.tools.toolkit import Toolkit, ToolResult
@@ -182,12 +192,21 @@ class DashboardState:
         *,
         output_dir: str | Path,
         dashboard_spec: DashboardSpec,
+        task_plan: TaskPlan | None = None,
+        replay_video: Path | None = None,
     ) -> None:
         root = Path(output_dir)
         self.dashboard_spec = dashboard_spec
+        self.task_plan = task_plan
         self.video_path = root / "episode.mp4"
         self._session_root = root
         self._task_spec = dashboard_spec["task"]
+        self._replay = dashboard_spec.get("replay")
+        self._live = dashboard_spec.get("live")
+        self._replay_video = replay_video
+        self._cancel_replay: Callable[[], None] | None = None
+        self._execution_report: ExecutionReport | None = None
+        self._report_activity: dict[str, Any] | None = None
         self._runtime_components = dashboard_spec["runtime_components"]
         self._runtime_names = {
             component["name"] for component in self._runtime_components
@@ -269,6 +288,10 @@ class DashboardState:
         with self._condition:
             if self._toolkit is not None and self._toolkit is not toolkit:
                 raise RuntimeError("a Dashboard Toolkit is already bound")
+            if self._execution_report is not None and self._toolkit is None:
+                reporting = ExecutionReportTools(self, self._task_generation)
+                toolkit.add_tools(iter_tools(reporting))
+                toolkit.set_tool_issue_callback(reporting.record_tool_issue)
             self._toolkit = toolkit
             self._projection_changed_locked()
 
@@ -461,6 +484,8 @@ class DashboardState:
         """Wake the controller so process-level cleanup can proceed."""
         with self._condition:
             self._shutdown_requested = True
+            if self._cancel_replay is not None:
+                self._cancel_replay()
             self._interaction_changed_locked()
 
     def continue_exploration(self, *, explicit: bool = False) -> None:
@@ -592,14 +617,27 @@ class DashboardState:
                     "Dashboard Session is still starting shared services"
                 )
 
+            active = self._task_state in {"starting", "running"}
+            if (
+                self._replay is not None
+                and not self._replay.get("restartable")
+                and (active or self._pending_task is not None)
+            ):
+                raise InteractionUnavailableError("A replay is already in progress")
+
+            if self._live is not None and (active or self._pending_task is not None):
+                raise InteractionUnavailableError(
+                    "已有 VLA 任务正在运行，请先停止当前任务"
+                )
             self._pending_task = dict(request)
             self._control_error = None
             self._control_feedback = []
 
-            active = self._task_state in {"starting", "running"}
             if active:
                 self._session_state = "switch_pending"
                 self._accepting_input = False
+                if self._cancel_replay is not None:
+                    self._cancel_replay()
                 for message in self._messages:
                     if message.status == "pending":
                         message.status = "unsent"
@@ -607,6 +645,20 @@ class DashboardState:
             else:
                 self._session_state = "task_starting"
             self._interaction_changed_locked()
+
+    def set_replay_cancel_callback(
+        self, generation: int, callback: Callable[[], None]
+    ) -> None:
+        """Bind a nonblocking cancellation signal to the active replay."""
+        with self._condition:
+            if (
+                generation != self._task_generation
+                or self._task_state not in {"starting", "running"}
+                or self.task_finalization_cancelled
+            ):
+                callback()
+            else:
+                self._cancel_replay = callback
 
     def set_next_model(self, model: str) -> None:
         """Change the model for subsequently claimed tasks, never the active one."""
@@ -665,6 +717,124 @@ class DashboardState:
             self._control_feedback.append(str(warning))
             self._interaction_changed_locked()
 
+    def execution_report(self, generation: int | None = None) -> dict[str, Any] | None:
+        """Return the current report, optionally for a specific TaskRun."""
+        with self._lock:
+            report = self._execution_report
+            if report is None or (
+                generation is not None and generation != report.generation
+            ):
+                return None
+            return report.snapshot()
+
+    def execution_report_instructions(self) -> str:
+        """Return reporting instructions for a TaskRun with a supplied plan."""
+        with self._lock:
+            return (
+                self._execution_report.instructions() if self._execution_report else ""
+            )
+
+    def _active_report(self, generation: int) -> ExecutionReport:
+        report = self._execution_report
+        if (
+            report is None
+            or report.generation != generation
+            or self._task_state != "running"
+        ):
+            raise ValueError("the task run is no longer accepting report updates")
+        return report
+
+    def report_subtask(
+        self,
+        generation: int,
+        task_id: str,
+        status: SubtaskStatus,
+        summary: str,
+        evidence: str,
+        percent: int | None,
+        *,
+        observation_step: int | None = None,
+    ) -> dict[str, Any]:
+        """Apply an agent update to the active task's supplied plan."""
+        with self._condition:
+            report = self._active_report(generation)
+            update = report.update_subtask(
+                task_id,
+                status,
+                summary,
+                evidence,
+                percent,
+                observation_step=observation_step,
+            )
+            self._projection_changed_locked()
+            return update
+
+    def inspect_report_runtime(
+        self,
+        generation: int,
+        task_id: str,
+        *,
+        skill: str,
+        observation: str,
+        abnormal: bool,
+    ) -> dict[str, Any]:
+        """Run the active report's runtime check and publish its findings."""
+        with self._condition:
+            report = self._active_report(generation)
+            failed_components = tuple(
+                name
+                for name, status in self._runtime.items()
+                if status["status"] == "failed"
+            )
+            result = report.inspect_runtime(
+                task_id,
+                failed_components=failed_components,
+                skill=skill,
+                observation=observation,
+                abnormal=abnormal,
+            )
+            self._projection_changed_locked()
+            return result
+
+    def record_planning_step(self, generation: int, step: PlanningStep) -> None:
+        """Publish a decomposition decision for the active task generation."""
+        with self._condition:
+            self._active_report(generation).record_planning_step(step)
+            self._projection_changed_locked()
+
+    def record_replay_review(self, generation: int, review: ReplayReview) -> None:
+        """Publish a replay review event for the active task generation."""
+        with self._condition:
+            self._active_report(generation).record_replay_review(review)
+            self._projection_changed_locked()
+
+    def record_report_tool_issue(
+        self, generation: int, name: str, result: ToolResult
+    ) -> None:
+        """Capture an execution error without writing to a replacement TaskRun."""
+        with self._condition:
+            report = self._execution_report
+            if (
+                report is None
+                or report.generation != generation
+                or self._task_state != "running"
+            ):
+                return
+            report.record_issue(
+                name, result.data.get("error"), uncertain=result.execution_uncertain
+            )
+            self._projection_changed_locked()
+
+    def record_report_finish(
+        self, finish_result: dict[str, Any] | None, native_success: bool | None
+    ) -> None:
+        """Pass planner and native outcomes to the report before completion."""
+        with self._lock:
+            if self._execution_report is not None:
+                self._execution_report.record_planner_finish(
+                    finish_result, native_success
+                )
+
     def complete_task(
         self,
         *,
@@ -684,7 +854,20 @@ class DashboardState:
                     "abort": "cancelled",
                 }[self.operator_verdict]
             self._task_state = state
+            self._cancel_replay = None
             self._error = None if error is None else str(error)
+            if self._execution_report is not None:
+                try:
+                    self._execution_report.complete(
+                        state,
+                        error=self._error,
+                        terminated=self._terminated,
+                        truncated=self._truncated,
+                    )
+                except OSError as exc:
+                    warning = f"Could not save execution_report.json: {exc}"
+                    logger.warning("%s", warning)
+                    self._control_feedback.append(warning)
             self._seal_interaction_locked()
             self._reset_unique_components_locked()
             self._session_state = (
@@ -701,6 +884,18 @@ class DashboardState:
         output_dir: Path,
     ) -> None:
         self._current_task = request
+        self._execution_report = (
+            ExecutionReport(
+                self.task_plan,
+                output_dir,
+                self._task_generation,
+                replay=self._replay,
+                live=self._live,
+            )
+            if self.task_plan is not None
+            else None
+        )
+        self._report_activity = None
         self.operator = None
         self.operator_verdict = None
         self.operator_exploration = False
@@ -979,6 +1174,16 @@ class DashboardState:
         if isinstance(event, TranscriptEvent):
             with self._condition:
                 self._events.append(event.payload)
+                event_type = event.payload.get("type")
+                if self._execution_report is not None and event_type in {
+                    "tool_call",
+                    "tool_result",
+                }:
+                    self._report_activity = {
+                        "type": event_type,
+                        "tool": event.payload["tool"],
+                        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    }
                 self._projection_changed_locked()
             return
         if isinstance(event, UsageEvent):
@@ -1018,6 +1223,11 @@ class DashboardState:
                 "status": event.status,
                 "error": None if event.error is None else str(event.error),
             }
+            if self._execution_report is not None and event.status == "failed":
+                self._execution_report.record_issue(
+                    event.component,
+                    event.error or f"Runtime component {event.component} failed.",
+                )
             self._projection_changed_locked()
 
     def _runtime_snapshot(self) -> dict[str, dict[str, str | None]]:
@@ -1063,6 +1273,13 @@ class DashboardState:
                 )
             self._terminated = self._terminated or record.terminated
             self._truncated = self._truncated or record.truncated
+            if self._execution_report is not None:
+                self._execution_report.observe_step(
+                    display_step,
+                    item["action"],
+                    result=item["result"] or {},
+                    truncated=record.truncated,
+                )
             self._projection_changed_locked()
 
     def _update_step_frames(self, record: StepRecord, *, display_step: int) -> None:
@@ -1192,8 +1409,15 @@ class DashboardState:
         with self._lock:
             return list(self._events[since:])
 
-    def frame(self, kind: str) -> bytes | None:
+    def frame(
+        self, kind: str, *, generation: int | None = None, index: int | None = None
+    ) -> bytes | None:
+        """Return a frame only if it matches the requested run and step."""
         with self._lock:
+            if generation is not None and generation != self._task_generation:
+                return None
+            if index is not None and index != self._frame_idx:
+                return None
             return self._frames.get(kind)
 
     def action_video_path(self, step: int) -> Path | None:
@@ -1201,9 +1425,16 @@ class DashboardState:
             path = self._action_video_paths.get(int(step))
         return path if path is not None and path.exists() else None
 
-    def has_video(self) -> bool:
+    def available_video_path(self) -> Path | None:
+        """Return the fixed replay source or the current run's finished video."""
         with self._lock:
-            return self._task_state in TERMINAL_RUN_STATES and self.video_path.exists()
+            path = self._replay_video
+            if path is None and self._task_state in TERMINAL_RUN_STATES:
+                path = self.video_path
+            return path if path is not None and path.is_file() else None
+
+    def has_video(self) -> bool:
+        return self.available_video_path() is not None
 
     def _frame_snapshot(self) -> tuple[int, dict[str, bool]]:
         return self._frame_idx, dict.fromkeys(self._frames, True)
@@ -1217,13 +1448,17 @@ class DashboardState:
             "error": self._error,
             "usage": dict(self._usage),
             "runtime": self._runtime_snapshot(),
-            "has_video": (
-                self._task_state in TERMINAL_RUN_STATES and self.video_path.exists()
-            ),
+            "has_video": self.has_video(),
             "frame_idx": frame_idx,
             "frame_available": frame_available,
             "n_events": len(self._events),
             "n_steps": len(self._timeline),
+            "report_revision": (
+                self._execution_report.revision if self._execution_report else None
+            ),
+            "report_activity": dict(self._report_activity)
+            if self._report_activity is not None
+            else None,
             "primitives_available": self._primitives_available_locked(),
             "interaction": self._interaction_snapshot_locked(),
             **self._session_fields_locked(),

@@ -1,4 +1,5 @@
 import { formatValue as fmtArgs, requestJSON } from "./http.js";
+import { createExecutionReport } from "./execution_report.js";
 import { createInteractionController } from "./interaction.js";
 import { makeAssistantTextElement } from "./markdown_table.js";
 import {
@@ -29,6 +30,7 @@ const COPY = {
       ready: "ready",
       failed: "failed",
     },
+    executionReport: "Execution report",
     reasoning: "Agent reasoning & tool calls",
     expandTools: "expand tool calls",
     autoScroll: "auto-scroll",
@@ -137,6 +139,7 @@ const COPY = {
       ready: "就绪",
       failed: "启动失败",
     },
+    executionReport: "任务执行报告",
     reasoning: "智能体推理与工具调用",
     expandTools: "展开工具调用",
     autoScroll: "自动滚动",
@@ -232,6 +235,12 @@ const COPY = {
 };
 
 const copy = COPY[LANGUAGE];
+const executionReport = createExecutionReport({
+  language: LANGUAGE,
+  panel: $("#executionReport"),
+  body: $("#executionReportBody"),
+  progressSummary: $("#reportProgressSummary"),
+});
 const RUNTIME_STATES = ["pending", "starting", "ready", "failed"];
 let runtimeComponents = [];
 let taskCommandUsage = "";
@@ -1192,6 +1201,7 @@ function refreshFrame(idx, opts = {}) {
 function applySessionSnapshot(snapshot) {
   const generationState = syncTaskGeneration(snapshot);
   if (generationState === "stale") return;
+  executionReport.applySnapshot(snapshot);
   setBadge(snapshot.state, snapshot.control_error || snapshot.error);
   setResult(snapshot.terminated, snapshot.state);
   renderRuntimeStatus(snapshot.runtime);
@@ -1335,6 +1345,7 @@ async function boot() {
       requestJSON("/api/session/config"),
     ]);
     configureDashboardSpec(dashboardSpec);
+    $("#reportLink").hidden = !dashboardSpec.task_plan;
     renderPlannerConfig(sessionConfig);
     interactionController.configureTaskCommand(dashboardSpec.task);
     connectSession();

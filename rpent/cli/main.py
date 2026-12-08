@@ -281,6 +281,11 @@ def _build_argparser() -> argparse.ArgumentParser:
         "are read from the CLI.",
     )
     ap.add_argument(
+        "--task-plan",
+        type=Path,
+        help="Enable the Dashboard execution report with an ordered task plan JSON.",
+    )
+    ap.add_argument(
         "--dashboard-host",
         default="127.0.0.1",
         help="Dashboard bind host. Defaults to 127.0.0.1.",
@@ -505,6 +510,8 @@ def main() -> int:
     )
     if args.dashboard and args.tui:
         parser.error("--dashboard and --tui cannot be used together")
+    if args.task_plan is not None and not args.dashboard:
+        parser.error("--task-plan requires --dashboard")
     try:
         external_env_dashboard = (
             robot_spec.is_real_robot

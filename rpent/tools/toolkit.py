@@ -210,6 +210,7 @@ class Toolkit:
         self._state = state
         self._memory = memory
         self._scheduler = _Scheduler()
+        self._tool_issue_callback: Callable[[str, ToolResult], None] | None = None
         self._register_common_tools()
 
     # ------------------------------------------------------------------
@@ -320,6 +321,12 @@ class Toolkit:
             replace(tool, description=substitute(tool.description))
             for tool in self._tools.values()
         )
+
+    def set_tool_issue_callback(
+        self, callback: Callable[[str, ToolResult], None]
+    ) -> None:
+        """Report observed tool errors and uncertain execution to the run owner."""
+        self._tool_issue_callback = callback
 
     def set_tool_budget(self, limit: int | None) -> None:
         """Start a task's budget, or clear its limit with None after cleanup."""
@@ -513,6 +520,10 @@ class Toolkit:
                     else "completed",
                     str(native.data.get("error", "")),
                 )
+            if self._tool_issue_callback is not None and (
+                native.is_error or native.execution_uncertain
+            ):
+                self._tool_issue_callback(name, native)
             return native
         finally:
             self._scheduler.release(operation)

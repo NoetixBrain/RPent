@@ -25,10 +25,18 @@
     <span class="grow"></span>
     <span class="meta" id="usageMeta"></span>
     <span class="meta" id="connMeta"></span>
+    <a id="reportLink" class="meta report-download" href="/report" data-i18n="executionReport" hidden>Execution report</a>
   </header>
 
   <main>
     <div class="col left">
+      <details id="executionReport" class="execution-report" open hidden>
+        <summary class="execution-report-heading">
+          <strong data-i18n="executionReport">Execution report</strong>
+          <span id="reportProgressSummary" class="meta"></span>
+        </summary>
+        <div id="executionReportBody" class="execution-report-body"></div>
+      </details>
       <div class="panel-title">
         <span data-i18n="reasoning">Agent reasoning &amp; tool calls</span>
         <span class="count" id="evCount"></span>

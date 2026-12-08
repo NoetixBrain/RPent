@@ -76,6 +76,7 @@ def test_dashboard_uses_robot_owned_descriptor(
     args = SimpleNamespace(
         planner="api",
         model="test",
+        task_plan=None,
         output_dir=tmp_path,
         verbose=False,
         env_endpoint="http://localhost:8115" if real_robot else None,

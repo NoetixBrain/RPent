@@ -22,7 +22,7 @@ RPent's runner saves the returned transcript through its existing output flow.
 import asyncio
 import json
 import threading
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
 from functools import partial
 from typing import Any
@@ -39,7 +39,9 @@ from pydantic_ai import (
     ModelRequestNode,
     ModelRetry,
     ModelSettings,
+    PartDeltaEvent,
     PartEndEvent,
+    PartStartEvent,
     RunCancelled,
     RunContext,
     RunUsage,
@@ -59,10 +61,16 @@ from pydantic_ai.exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.messages import ModelMessage, UserContent, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ToolCallPartDelta,
+    UserContent,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.run import AgentRun, AgentRunResult
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
+from pydantic_core import from_json
 
 from rpent.dashboard.events import DashboardEventSink, TranscriptEvent, UsageEvent
 from rpent.dashboard.interaction import DashboardInteractionPort, DashboardMessage
@@ -126,8 +134,15 @@ class ApiAgentLoop(Planner):
         max_turns: int,
         input_queue=None,
         dashboard_interaction: DashboardInteractionPort | None = None,
+        initial_images: Sequence[bytes] = (),
+        on_first_output: Callable[[], None] | None = None,
+        on_finish_draft: Callable[[dict[str, Any]], None] | None = None,
+        include_standard_instructions: bool = True,
+        require_finish: bool = False,
+        allow_image_lookup: bool = True,
+        cancellation_token: CancellationToken | None = None,
     ) -> PlannerResult:
-        """Run a conversation and return its transcript for RPent to save."""
+        """Run a conversation with optional camera images and finish draft updates."""
         if max_turns < 1:
             raise ValueError("max_turns must be positive")
         if input_queue is not None:
@@ -142,6 +157,13 @@ class ApiAgentLoop(Planner):
                     toolkit,
                     max_turns,
                     dashboard_interaction,
+                    initial_images,
+                    on_first_output,
+                    on_finish_draft,
+                    include_standard_instructions,
+                    require_finish,
+                    allow_image_lookup,
+                    cancellation_token,
                 )
             )
         finally:
@@ -154,6 +176,13 @@ class ApiAgentLoop(Planner):
         toolkit: Toolkit,
         max_turns: int,
         interaction: DashboardInteractionPort | None,
+        initial_images: Sequence[bytes] = (),
+        on_first_output: Callable[[], None] | None = None,
+        on_finish_draft: Callable[[dict[str, Any]], None] | None = None,
+        include_standard_instructions: bool = True,
+        require_finish: bool = False,
+        allow_image_lookup: bool = True,
+        cancellation_token: CancellationToken | None = None,
     ) -> PlannerResult:
         toolkit.set_tool_budget(max_turns)
         conversation_id = uuid4().hex
@@ -171,13 +200,25 @@ class ApiAgentLoop(Planner):
             dashboard_events=self.dashboard_events,
             no_images=self.no_images,
             capture=capture,
+            allow_image_lookup=allow_image_lookup,
         )
-        session = _Session(adapter, conversation_id, interactive=self.interactive)
+        session = _Session(
+            adapter,
+            conversation_id,
+            interactive=self.interactive,
+            initial_images=() if self.no_images else initial_images,
+            on_first_output=on_first_output,
+            on_finish_draft=on_finish_draft,
+        )
         agent = Agent(
             capture if capture is not None else self.model,
             name="rpent_api",
-            system_prompt=(API_PLANNER_INSTRUCTIONS, system_prompt),
-            output_type=adapter.output_types,
+            system_prompt=(API_PLANNER_INSTRUCTIONS, system_prompt)
+            if include_standard_instructions
+            else system_prompt,
+            output_type=adapter.output_tools
+            if require_finish
+            else [str, *adapter.output_tools],
             toolsets=[adapter],
             # Accepted finish skips sibling tool calls in the same response.
             end_strategy="early",
@@ -207,7 +248,11 @@ class ApiAgentLoop(Planner):
                 submit_while_busy=True,
             )
         run_task = asyncio.create_task(
-            session.run(_ConversationAgent(agent), user_message)
+            session.run(
+                _ConversationAgent(agent),
+                user_message,
+                cancellation_token=cancellation_token,
+            )
         )
         try:
             done, _ = await asyncio.wait(
@@ -334,6 +379,7 @@ class _HarnessToolkit(FunctionToolset):
         dashboard_events: DashboardEventSink,
         no_images: bool,
         capture: CapturingModel | None = None,
+        allow_image_lookup: bool = True,
     ) -> None:
         super().__init__(id="rpent")
         self.toolkit = toolkit
@@ -345,8 +391,9 @@ class _HarnessToolkit(FunctionToolset):
         self.messages: list[dict[str, Any]] = []
         self.stopping = threading.Event()
         self.validators: dict[str, Draft202012Validator] = {}
-        self.output_types: list[Any] = [str]
-        self.add_tool(Tool(self.read_image, takes_ctx=True, sequential=True))
+        self.output_tools: list[ToolOutput] = []
+        if allow_image_lookup:
+            self.add_tool(Tool(self.read_image, takes_ctx=True, sequential=True))
         for declaration in toolkit.list_tools():
             spec = {
                 "name": declaration.name,
@@ -374,7 +421,7 @@ class _HarnessToolkit(FunctionToolset):
                             self.capture.feedback(ctx, "json", self.finish_result)
                         return self.finish_result
 
-                self.output_types.append(
+                self.output_tools.append(
                     ToolOutput(
                         finish, name="finish", description=spec.get("description")
                     )
@@ -537,12 +584,19 @@ class _Session(AbstractCapability):
         conversation_id: str,
         *,
         interactive: bool = False,
+        initial_images: Sequence[bytes] = (),
+        on_first_output: Callable[[], None] | None = None,
+        on_finish_draft: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.toolkit = toolkit
         self.conversation_id = conversation_id
         self.limits = UsageLimits(request_limit=None)
         self.usage = RunUsage()
         self.interactive = interactive
+        self._initial_images = tuple(initial_images)
+        self._on_first_output = on_first_output
+        self._on_finish_draft = on_finish_draft
+        self._draft_parts: dict[int, ToolCallPart] = {}
         self.diagnostics: list[str] = []
         self.stop_info: dict[str, Any] | None = None
         self.stop_reason = "stopped"
@@ -647,6 +701,20 @@ class _Session(AbstractCapability):
             # The SDK puts the task last. Keep it with the context during compaction.
             parts = list(node.request.parts)
             parts.insert(-1, UserPromptPart(render_environment_context()))
+            if self._initial_images:
+                prompt = parts[-1]
+                assert isinstance(prompt, UserPromptPart)
+                content = (
+                    [prompt.content]
+                    if isinstance(prompt.content, str)
+                    else list(prompt.content)
+                )
+                content.extend(
+                    BinaryContent(data=image, media_type="image/png")
+                    for image in self._initial_images
+                )
+                prompt.content = content
+                self._initial_images = ()
             node.request.parts = parts
         while not self.inbox.empty():
             submission = self.inbox.get_nowait()
@@ -700,6 +768,7 @@ class _Session(AbstractCapability):
 
     @on_event(PartEndEvent)
     async def emit_part(self, ctx: RunContext, event: PartEndEvent) -> None:
+        self._draft_parts.pop(event.index, None)
         part = event.part
         if not isinstance(part, (TextPart, ThinkingPart)) or not part.content:
             return
@@ -709,6 +778,42 @@ class _Session(AbstractCapability):
         )
         if not self.interactive:
             logger.info("[%s] %s", kind, part.content)
+
+    @on_event(PartStartEvent)
+    async def notify_first_output(self, ctx: RunContext, event: PartStartEvent) -> None:
+        """Notify the caller as the model opens its response or a tool call."""
+        callback = self._on_first_output
+        if callback is not None:
+            self._on_first_output = None
+            callback()
+        if self._on_finish_draft is not None and isinstance(event.part, ToolCallPart):
+            self._draft_parts[event.index] = event.part
+            self._publish_finish_draft(event.part)
+
+    @on_event(PartDeltaEvent)
+    async def update_finish_draft(self, ctx: RunContext, event: PartDeltaEvent) -> None:
+        """Update public finish arguments while the tool call is streaming."""
+        part = self._draft_parts.get(event.index)
+        if part is not None and isinstance(event.delta, ToolCallPartDelta):
+            updated = event.delta.apply(part)
+            assert isinstance(updated, ToolCallPart)
+            self._draft_parts[event.index] = updated
+            self._publish_finish_draft(updated)
+
+    def _publish_finish_draft(self, part: ToolCallPart) -> None:
+        callback = self._on_finish_draft
+        if callback is None or part.tool_name != "finish" or not part.args:
+            return
+        try:
+            args = (
+                from_json(part.args, allow_partial="trailing-strings")
+                if isinstance(part.args, str)
+                else part.args
+            )
+        except ValueError:
+            return
+        if isinstance(args, dict) and args:
+            callback(args)
 
     def emit_user(self, text: str) -> None:
         self.toolkit.messages.append({"role": "user", "content": text})
@@ -769,7 +874,12 @@ class _Session(AbstractCapability):
             usage_limits=self.limits,
         )
 
-    async def run(self, agent: _ConversationAgent, prompt: str) -> None:
+    async def run(
+        self,
+        agent: _ConversationAgent,
+        prompt: str,
+        cancellation_token: CancellationToken | None = None,
+    ) -> None:
         tasks: list[asyncio.Task] = []
         try:
             if self.interactive:
@@ -777,12 +887,14 @@ class _Session(AbstractCapability):
                 return
             if self.control is None:
                 self.emit_user(prompt)
-                await self._run_conversation(agent, prompt)
+                await self._run_conversation(agent, prompt, cancellation_token)
                 return
             await self.control.start()
             tasks = [
                 asyncio.create_task(self.control.run(self)),
-                asyncio.create_task(self._run_conversation(agent, prompt)),
+                asyncio.create_task(
+                    self._run_conversation(agent, prompt, cancellation_token)
+                ),
             ]
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -810,10 +922,15 @@ class _Session(AbstractCapability):
                     if isinstance(outcome, Exception):
                         self.record_failure(outcome, cleanup=True)
 
-    async def _run_conversation(self, agent: _ConversationAgent, prompt: str) -> None:
+    async def _run_conversation(
+        self,
+        agent: _ConversationAgent,
+        prompt: str,
+        cancellation_token: CancellationToken | None = None,
+    ) -> None:
         """Run the SDK, then wait for Dashboard follow-ups in the same conversation."""
         while True:
-            self.cancellation = CancellationToken()
+            self.cancellation = cancellation_token or CancellationToken()
             self.run_done.clear()
             self.completions = 1
             try:
@@ -837,6 +954,7 @@ class _Session(AbstractCapability):
                 self._closing
                 or self.toolkit.finish_result is not None
                 or self.control is None
+                or (cancellation_token is not None and cancellation_token.cancelled)
             ):
                 return
             if self.toolkit.toolkit.tool_limit_reached:

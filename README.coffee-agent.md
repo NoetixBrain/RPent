@@ -2,7 +2,7 @@
 
 这个项目基于 RPent，在咖啡场景中用本地 Qwen 核验观测、跟踪任务进度，并在 VLA 推理期间决定是否放行动作。开箱演示提供录像回放和模拟控制器。真机联调沿用现场 VLA、相机和控制器接口。部署包的源码基线是 [RLinf/RPent `a8f336f`](https://github.com/RLinf/RPent/commit/a8f336fc8b798be28f6216c9d51466dd5a8e6ed8)。
 
-本文对应 2026-12-08 的咖啡迁移包，拟用于 `NoetixBrain/RPent` 的 `Qwen_test` 分支。编写时核对到目标分支位于 `91291f9`，与当时的 fork `main` 一致。以下咖啡功能和命令以已验证的迁移包为准。 [目标分支](https://github.com/NoetixBrain/RPent/tree/Qwen_test) · [分支快照](https://github.com/NoetixBrain/RPent/commit/91291f92a6147621af3a97c36617e61c81499484)
+咖啡示例与 VLA 适配器源码位于 [examples/coffee_agent](examples/coffee_agent/)。2026-12-08 的单文件部署包带本地 Qwen、运行时和录像资产，可直接启动，也可为分支源码提供模型和演示数据。
 
 ## 使用的组件
 
@@ -22,7 +22,7 @@
 - Runtime 显示视觉核验、采集和执行异常。终止报告保留结论、故障原因及证据。页面可导出 JSON。
 - 回放可通过 **重新回放** 打断本轮采集和模型流。VLA 联调可通过 **停止任务** 发出停止请求，等待控制器回执。
 
-## 启动
+## 使用单包启动
 
 从项目交接处取得 `RPent-Coffee-Robot-20261208-linux-x86_64.tar`。归档约 20 GB，包含 Python 3.12、FFmpeg、模型、视觉投影器和启动脚本。目标机使用 Linux x86_64，建议预留至少 42 GB 磁盘空间。CPU 后端需要 AVX2，建议至少 32 GB 内存。包内预编译 CUDA 后端面向算力 8.9，使用目标机的兼容 NVIDIA 驱动。
 
@@ -42,13 +42,26 @@ cd RPent-Coffee-Robot-20261208
 | `./start.sh live` | 连接现场适配器，再点 **核查实时观测** |
 | `./start.sh live --execute` | 在接好并验收适配器后运行真机任务 |
 
+## 从 GitHub 源码启动
+
+准备已解压的部署包，用 `RPENT_COFFEE_BUNDLE` 指向它。启动脚本读取当前检出的 RPent 和咖啡示例源码，并使用部署包提供的 Python 依赖、Qwen 服务和相机资产。将下方路径换成实际解压目录。
+
+```bash
+git clone --branch Qwen_test --single-branch https://github.com/NoetixBrain/RPent.git RPent-Qwen_test
+cd RPent-Qwen_test
+export RPENT_COFFEE_BUNDLE=/path/to/RPent-Coffee-Robot-20261208
+./examples/coffee_agent/start.sh
+```
+
+打开 <http://127.0.0.1:44080/>。启动脚本同样接受 `mock`、`live` 和 `live --execute`。默认报告目录为 `logs/coffee-agent/`。已有兼容的 Qwen 模型服务时，可用 `RPENT_QWEN_BASE_URL` 指定其 `/v1` 地址。使用自己的 Python 3.11–3.12 环境时，安装 `pip install -e '.[planner]'`，回放需 FFmpeg，并可用 `--video` 指定自备录像。
+
 ## 录像如何取帧、判断和切换
 
 1. **采集画面。** 默认录像是 30 FPS，FFmpeg 每 10 个源帧采一帧，供看板按 3 Hz 更新。每项子任务只安排一次首轮核验。默认攒够开头 6 个采样帧，取首尾两张拼成带时间戳的图。短片段用阶段结束前实际采到的画面。
 2. **送 Qwen 核验。** 模型收到订单、当前子任务、验收条件和两张画面。回放提示词要求 `finish` 返回 `status=observing`、公开说明 `note` 及异常字段。说明包含观察到的画面、与验收条件的关系、当下判断和下一次观察点。若模型看到异常，填 `abnormal=true` 并写出 `anomaly`。RPent 将这份证据记入 Runtime。模型请求最终未返回有效结果时，看板标为核验失败。
 3. **推进阶段。** 录像的 `playlist.json` 提供每段的 `start_frame` 和 `end_frame`。回放到 `end_frame / fps` 时，程序记录当前段完成，按 `tasklist` 进入下一项。相机和标志位由采集线程推进，Qwen 核验在另一条执行路径上流式更新。画面上的进度表示录像播放进度。
 
-以 **研磨咖啡粉** 为例，采样帧是 `0、10、20、30、40、50`，首轮核验实际使用 **第 0 帧和第 50 帧**（`0.000 s`、`1.667 s`，帧号从 0 开始）。其结束标志是 **第 889 帧**（`29.633 s`），此时回放进入压粉。首轮核验覆盖的是子任务开头这两帧。提示词见迁移包内的 `demo/coffee-eight-stage-replay/prompts/review.txt`。
+以 **研磨咖啡粉** 为例，采样帧是 `0、10、20、30、40、50`，首轮核验实际使用 **第 0 帧和第 50 帧**（`0.000 s`、`1.667 s`，帧号从 0 开始）。其结束标志是 **第 889 帧**（`29.633 s`），此时回放进入压粉。首轮核验覆盖的是子任务开头这两帧。提示词随示例源码提供。 [回放核验提示词](examples/coffee_agent/demo/coffee-eight-stage-replay/prompts/review.txt)
 
 ## VLA 推理期间怎么用 Agent
 
@@ -78,9 +91,9 @@ PYTHONPATH="$PWD/integration:/path/to/robot/code" \
   python integration/adapter.py --driver robot_driver:create_driver --url http://127.0.0.1:44080
 ```
 
-只读联调通过后，核对现场模型的图像键、归一化、双臂与夹爪映射、动作单位和控制器回执。先在现场用单项任务清单验收正常动作与停止，再启动整单。通过 `--tasklist` 指定清单，通过 `--task-id` 选择订单。驱动方法和 HTTP 路由在迁移包的 `integration/README.md`，可运行的示例驱动在 `integration/mock_vla.py`。
+只读联调通过后，核对现场模型的图像键、归一化、双臂与夹爪映射、动作单位和控制器回执。先在现场用单项任务清单验收正常动作与停止，再启动整单。通过 `--tasklist` 指定清单，通过 `--task-id` 选择订单。用源码启动时，从仓库根目录调用 `./examples/coffee_agent/start.sh live`，命令里的 `integration` 路径改为 `examples/coffee_agent/integration`。 [驱动契约](examples/coffee_agent/integration/README.md) · [示例驱动](examples/coffee_agent/integration/mock_vla.py)
 
-## 对 RPent 和目标分支的改动
+## 对 RPent 的改动
 
 咖啡版复用了 RPent 的任务会话、API Planner、工具调度和观测记录。框架侧主要扩展了以下路径。
 
@@ -93,10 +106,10 @@ PYTHONPATH="$PWD/integration:/path/to/robot/code" \
 
 将迁移包里的 `RPent/` 与源码基线 `a8f336f` 比对，**修改 13 个既有文件，新增 6 个文件，共 +3,345 行、−35 行**。13 个既有文件中有 10 个源码文件和 3 个测试文件。场景任务清单、回放脚本、VLA 适配器、启动脚本及模型资产位于归档的其他目录，行数统计以 `RPent/` 源码和测试为范围。
 
-目标 `Qwen_test` 比部署包的源码基线多 6 个上游提交，其中 6 个文件同时被咖啡版修改。三方文本试合并发现两个冲突文件，`rpent/cli/dashboard.py` 有 1 处，`rpent/planner/api_loop.py` 有 4 处。合入目标分支时需要解决这些冲突，并重新验证启动、看板输出和打断。 [基线到目标分支的比较](https://github.com/NoetixBrain/RPent/compare/a8f336fc8b798be28f6216c9d51466dd5a8e6ed8...91291f92a6147621af3a97c36617e61c81499484)
+源码在 `Qwen_test` 的 `91291f9` 框架基线上集成。CLI 与 API Planner 的重叠改动结合了上游的超时、停止和清理流程与咖啡版的报告、流式核验及回放打断。
 
 ## 已验证的范围
 
-在 Linux x86_64 / RTX 4090 上，从最终单归档解压并运行包内 Qwen。模拟拿铁的 8 项均完成，日志确认每项都按「推理开始 → Agent 放行 → 执行 → 回执」推进。也验证了回放打断、故障停止、手动停止、独立适配器的只读观测与执行回执，以及重复回执和迟到回执的处理。真机技能、现场异常识别准确率和合入 `Qwen_test` 后的结果仍待现场或分支验收。
+在 Linux x86_64 / RTX 4090 上，从最终单归档解压并运行包内 Qwen。模拟拿铁的 8 项均完成，日志确认每项都按「推理开始 → Agent 放行 → 执行 → 回执」推进。也验证了回放打断、故障停止、手动停止、独立适配器的只读观测与执行回执，以及重复回执和迟到回执的处理。分支源码通过 446 项相关单元测试，并使用包内 Qwen 复测了录像打断、8 项模拟 VLA 以及故障和停止回执。真机技能和现场异常识别准确率仍待现场验收。
 
 回放报告位于 `demo/coffee-eight-stage-replay/run-*/tasks/*/`。模拟与真机报告位于 `runs/*/tasks/*/`，其中 `execution_report.json` 保存看板报告，`vla-events.jsonl` 保存对应指令、判断与控制器回执。

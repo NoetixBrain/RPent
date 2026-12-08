@@ -1,0 +1,78 @@
+{
+  "batch": "coffee_1114",
+  "camera": "observation.images.head",
+  "episode": 0,
+  "stages": [
+    {
+      "stage_id": "coffee1",
+      "fps": 30,
+      "source_frames": 889,
+      "label": "研磨咖啡粉",
+      "start_frame": 0,
+      "end_frame": 889
+    },
+    {
+      "stage_id": "coffee2",
+      "fps": 30,
+      "source_frames": 731,
+      "label": "压粉",
+      "start_frame": 889,
+      "end_frame": 1620
+    },
+    {
+      "stage_id": "coffee3",
+      "fps": 30,
+      "source_frames": 770,
+      "label": "装上手柄",
+      "start_frame": 1620,
+      "end_frame": 2390
+    },
+    {
+      "stage_id": "coffee4",
+      "fps": 30,
+      "source_frames": 1454,
+      "label": "萃取与备奶",
+      "start_frame": 2390,
+      "end_frame": 3844
+    },
+    {
+      "stage_id": "coffee5",
+      "fps": 30,
+      "source_frames": 1381,
+      "label": "打奶泡",
+      "start_frame": 3844,
+      "end_frame": 5225
+    },
+    {
+      "stage_id": "coffee6",
+      "fps": 30,
+      "source_frames": 1158,
+      "label": "复位蒸汽棒",
+      "start_frame": 5225,
+      "end_frame": 6383
+    },
+    {
+      "stage_id": "coffee7",
+      "fps": 30,
+      "source_frames": 1422,
+      "label": "倒奶拉花",
+      "start_frame": 6383,
+      "end_frame": 7805
+    },
+    {
+      "stage_id": "coffee8",
+      "fps": 30,
+      "source_frames": 2840,
+      "label": "清洁收尾",
+      "start_frame": 7805,
+      "end_frame": 10645
+    }
+  ],
+  "video": "coffee-eight-stages.mp4",
+  "source_fps": 30,
+  "total_frames": 10645,
+  "width": 424,
+  "height": 240,
+  "duration_s": 354.8333333333333,
+  "sample_rate_hz": 3
+}

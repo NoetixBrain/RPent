@@ -284,6 +284,92 @@ def test_anthropic_request_retains_all_prompt_cache_controls(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("no_images", [False, True])
+@pytest.mark.parametrize("allow_image_lookup", [False, True])
+def test_opening_observation_and_first_model_output(
+    tmp_path, no_images, allow_image_lookup
+):
+    histories = []
+    first_output = []
+
+    async def stream(messages, info):
+        histories.append(copy.deepcopy(messages))
+        assert (
+            "read_image" in {tool.name for tool in info.function_tools}
+        ) is allow_image_lookup
+        yield "Checking the captured observation."
+        yield finish()
+
+    result, _, _ = solve(
+        tmp_path,
+        FunctionModel(stream_function=stream),
+        initial_images=(b"opening-camera-frame",),
+        on_first_output=lambda: first_output.append(True),
+        include_standard_instructions=False,
+        no_images=no_images,
+        allow_image_lookup=allow_image_lookup,
+    )
+    assert result.error is None and result.finish_result == {
+        "_finish": True,
+        **FINISH_ARGS,
+    }
+    assert first_output == [True]
+    assert all(
+        getattr(part, "content", None) != API_PLANNER_INSTRUCTIONS
+        for request in histories[0]
+        if isinstance(request, ModelRequest)
+        for part in request.parts
+    )
+    prompt = user_texts(histories[0])[-1]
+    if no_images:
+        assert prompt == "Do the task."
+    else:
+        assert prompt[0] == "Do the task."
+        assert [(image.data, image.media_type) for image in prompt[1:]] == [
+            (b"opening-camera-frame", "image/png")
+        ]
+
+
+def test_finish_draft_streams_arguments_only(tmp_path):
+    drafts = []
+
+    async def stream(messages, info):
+        yield {1: DeltaThinkingPart(content="A private model part.")}
+        yield "Ordinary model text."
+        yield {
+            0: DeltaToolCall(
+                name="finish",
+                json_args='{"status":"success","summary":"visible',
+            )
+        }
+        yield {0: DeltaToolCall(json_args=' evidence"}')}
+
+    result, _, _ = solve(
+        tmp_path, FunctionModel(stream_function=stream), on_finish_draft=drafts.append
+    )
+    assert result.error is None
+    assert [draft["summary"] for draft in drafts] == ["visible", "visible evidence"]
+    assert result.finish_result["summary"] == drafts[-1]["summary"]
+
+
+def test_finish_can_be_required_for_structured_reports(tmp_path):
+    requests = []
+
+    async def stream(messages, info):
+        requests.append(info.allow_text_output)
+        if len(requests) == 1:
+            yield "Free-form text without a report."
+        else:
+            yield finish()
+
+    result, _, _ = solve(
+        tmp_path, FunctionModel(stream_function=stream), require_finish=True
+    )
+    assert requests == [False, False]
+    assert result.error is None
+    assert result.finish_result == {"_finish": True, **FINISH_ARGS}
+
+
+@pytest.mark.parametrize("no_images", [False, True])
 def test_multimodal_tool_results_and_dashboard_events(tmp_path, no_images):
     histories = []
 

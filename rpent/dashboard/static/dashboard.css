@@ -82,6 +82,42 @@
   }
   .panel-title .count { color: var(--fg); font-weight: 600; }
 
+  .execution-report {
+    flex-shrink: 0; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .execution-report-heading {
+    padding: 9px 16px; cursor: pointer; font-size: 14px;
+  }
+  .execution-report-heading .meta { margin-inline-start: 8px; }
+  .execution-report-body {
+    padding: 3px 16px 14px; max-height: min(49vh, 520px); overflow: auto;
+    font-size: 13px; overflow-wrap: anywhere;
+  }
+  .report-overview, .report-row-heading {
+    display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  }
+  .report-overview h2 { flex: 1; font-size: 17px; margin: 0; }
+  .report-download { color: var(--accent); font-weight: 600; }
+  .report-progress { width: 100%; height: 8px; display: block; accent-color: var(--accent); }
+  .report-section { margin-top: 12px; }
+  .report-section h3 { margin: 0 0 5px; font-size: 13px; }
+  .report-section summary { cursor: pointer; font-weight: 600; }
+  .report-list { list-style: none; margin: 4px 0 0; padding: 0; }
+  .report-task-list { list-style: decimal; padding-inline-start: 19px; }
+  .report-row { padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .report-row:last-child { border-bottom: 0; }
+  .report-row-heading strong { flex: 1 1 125px; }
+  .report-row p, .report-termination p { margin: 2px 0 0; white-space: pre-wrap; }
+  .report-status { font-weight: 650; color: var(--muted); }
+  .report-status[data-status="completed"], .report-status[data-status="ok"],
+  .report-status[data-status="succeeded"] { color: var(--green); }
+  .report-status[data-status="running"] { color: var(--accent); }
+  .report-status[data-status="blocked"], .report-status[data-status="unavailable"],
+  .report-status[data-status="unverified"] { color: var(--yellow); }
+  .report-status[data-status="failed"], .report-status[data-status="anomaly"] { color: var(--red); }
+  .report-row .report-progress { margin-top: 5px; height: 5px; }
+  .report-termination { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; }
+
   /* transcript */
   #transcript { flex: 1; overflow-y: auto; padding: 14px 18px; }
   .ev { margin-bottom: 8px; }

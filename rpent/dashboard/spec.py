@@ -54,7 +54,46 @@ class DashboardSpecRequired(TypedDict):
     primitives: tuple[str, ...]
 
 
+class ReplayStageSpec(TypedDict):
+    stage_id: str
+    start_s: float
+    end_s: float
+
+
+class ReplaySpecRequired(TypedDict):
+    episode: int
+    camera: str
+    camera_label: str
+    frame_kind: str
+    duration_s: float
+    sample_times_s: tuple[float, ...]
+    observation_tool: str
+    start_command: str
+
+
+class ReplaySpec(ReplaySpecRequired, total=False):
+    """Describe a prerecorded source and the way its frames are reviewed."""
+
+    stage_id: str
+    stages: tuple[ReplayStageSpec, ...]
+    sample_rate_hz: float
+    preview_window_s: float
+    order_title: str
+    agent_review: bool
+    marker_playback: bool
+    restartable: bool
+    planning_chars_per_second: float
+
+
+class LiveSpec(TypedDict):
+    mode: Literal["mock", "live", "observe"]
+    order_title: str
+    start_command: str
+
+
 class DashboardSpec(DashboardSpecRequired, total=False):
     external_env: bool
+    replay: ReplaySpec
+    live: LiveSpec
     # A message directs the operator elsewhere; None requests guarded continuation.
     operator_commands: dict[str, str | None]

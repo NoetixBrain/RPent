@@ -85,6 +85,15 @@ def run_dashboard_session(
     from rpent.dashboard.state import DashboardState
     from rpent.utils.config import get_repo_root
 
+    task_plan = None
+    if args.task_plan is not None:
+        from rpent.dashboard.execution_report import TaskPlan
+
+        try:
+            task_plan = TaskPlan.model_validate_json(args.task_plan.read_bytes())
+        except (OSError, ValueError) as exc:
+            parser.error(f"Could not read task plan {args.task_plan}: {exc}")
+
     runtime_components = tuple(
         component
         for component in dashboard_spec["runtime_components"]
@@ -133,6 +142,7 @@ def run_dashboard_session(
     state = DashboardState(
         output_dir=session_root,
         dashboard_spec=dashboard_spec,
+        task_plan=task_plan,
     )
     dashboard_server = DashboardServer(
         host=args.dashboard_host,
@@ -333,6 +343,8 @@ def _run_dashboard_task(
                         "session_max": sessions,
                     },
                 )
+                if args.task_plan is not None:
+                    system_prompt += state.execution_report_instructions()
                 state_output_dir = output_dir
                 if getattr(task_args, "explore", False):
                     state_output_dir = (
@@ -609,6 +621,8 @@ def _run_dashboard_task(
                 if previous_error
                 else finalization_error
             )
+    if args.task_plan is not None:
+        state.record_report_finish(finish_result, environment_success)
     if category == "cancelled" and not cancelled_reason and not task_error:
         raise DashboardTaskCancelled(outcome["reason"])
     return task_error

@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="__DASHBOARD_LANGUAGE__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RPent · Execution report</title>
+  <link rel="stylesheet" href="/static/report.css?v=__REPORT_ASSET_VERSION__">
+  <script type="module" src="/static/report.js?v=__REPORT_ASSET_VERSION__"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand"><i class="brand-mark" aria-hidden="true"></i><b>RPent</b><span data-copy="report">Execution monitor</span></div>
+      <nav class="controls">
+        <span id="connection" class="connection" data-status="pending" role="status" data-copy="connecting">Connecting</span>
+        <a class="quiet-link" href="/dashboard" data-copy="diagnostics">Diagnostics</a>
+        <a id="export" class="button" aria-disabled="true" download="execution_report.json" data-copy="export">Export JSON</a>
+        <button id="stop-live" class="button" type="button" disabled hidden data-copy="stopLive">Stop</button>
+        <button id="start" class="button primary" type="button" disabled hidden data-copy="start">Start replay</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <header class="overview card">
+      <div class="run-title">
+        <h1 id="title" data-copy="report">Execution monitor</h1>
+        <p id="source" class="muted" hidden></p>
+      </div>
+      <section class="summary" aria-labelledby="overall-heading">
+        <h2 id="overall-heading" data-copy="overall">Overall progress</h2>
+        <p class="metric"><strong id="overall-value">—</strong><span id="overall-unit" data-copy="stagesComplete">stages verified</span></p>
+      </section>
+      <section id="observation-summary" class="summary" aria-labelledby="observation-heading" hidden>
+        <h2 id="observation-heading" data-copy="observationProgress">Camera samples</h2>
+        <p class="metric"><strong id="observation-value">—</strong><span data-copy="frames">frames</span></p>
+      </section>
+      <div class="run-state">
+        <span id="run-status" class="tag" data-status="pending" data-copy="waiting">Waiting</span>
+        <a id="outcome-link" class="tag outcome-link" href="#termination-heading" hidden></a>
+      </div>
+    </header>
+    <p id="feedback" class="feedback" role="alert" hidden></p>
+
+    <div class="workbench">
+      <section class="card plan-panel" aria-labelledby="plan-heading">
+        <header class="card-heading">
+          <h2 id="plan-heading" data-copy="plan">Initial task plan</h2>
+          <span id="planning-mode" class="muted" data-copy="planningMode" hidden>Demo</span>
+        </header>
+        <div id="plan-scroll" class="plan-scroll" tabindex="0" aria-labelledby="plan-heading">
+          <div id="order-card" class="order-card" hidden>
+            <span data-copy="order">Order</span>
+            <strong id="order-title"></strong>
+          </div>
+          <p id="plan-empty" class="muted empty" data-copy="awaitPlan" hidden>The order will arrive when the replay starts.</p>
+          <ol id="plan-list" class="plan-list"></ol>
+        </div>
+      </section>
+
+      <div class="execution-column">
+        <section class="card camera-panel" aria-labelledby="camera-heading">
+          <header class="card-heading">
+            <h2 id="camera-heading" data-copy="camera">Camera observations</h2>
+            <div class="media-controls" id="media-controls" hidden>
+              <button type="button" id="view-frame" aria-pressed="true" data-copy="frame">Agent view</button>
+              <button type="button" id="view-video" aria-pressed="false" data-copy="video">Source video</button>
+            </div>
+          </header>
+          <div class="viewport">
+            <video id="video" controls playsinline preload="metadata" hidden></video>
+            <img id="frame" alt="" hidden>
+            <p id="camera-placeholder" data-copy="awaitFrame">Waiting for the first observation</p>
+          </div>
+          <div class="camera-context">
+            <p id="camera-caption" class="muted" hidden></p>
+            <ol id="samples" class="samples" hidden></ol>
+          </div>
+        </section>
+
+        <section class="card progress-panel" aria-labelledby="tasks-heading">
+          <header class="card-heading progress-heading">
+            <div>
+              <h2 id="tasks-heading" data-copy="tasks">Current task progress</h2>
+              <p id="scope-value" class="task-title">—</p>
+            </div>
+            <span id="stage-status" class="tag" hidden></span>
+          </header>
+          <div class="plot">
+            <div class="plot-meta">
+              <p class="plot-reading"><span>Progress</span><strong id="plot-value">—</strong><span id="plot-source" class="plot-source" hidden></span></p>
+              <span id="plot-time" class="muted"></span>
+            </div>
+            <canvas id="progress-curve" role="img" aria-labelledby="tasks-heading" aria-describedby="plot-value plot-time plot-source"></canvas>
+          </div>
+        </section>
+
+        <div class="checks">
+          <section class="card check-panel" aria-labelledby="runtime-heading">
+            <header class="card-heading"><h2 id="runtime-heading" data-copy="runtime">Runtime checks</h2></header>
+            <div id="runtime" class="check-body" tabindex="0" aria-labelledby="runtime-heading"></div>
+          </section>
+          <section class="card check-panel" aria-labelledby="termination-heading">
+            <header class="card-heading"><h2 id="termination-heading" data-copy="termination">Failure and stop</h2></header>
+            <div id="termination" class="check-body" tabindex="0" aria-labelledby="termination-heading"></div>
+          </section>
+        </div>
+      </div>
+
+      <section class="card cot-panel" aria-labelledby="decision-heading">
+        <header class="card-heading cot-heading">
+          <div><h2 id="decision-heading">CoT</h2><span data-copy="trace">Agent decision record</span></div>
+          <button id="follow-latest" class="follow-button" type="button" data-copy="follow" hidden>Back to live</button>
+        </header>
+        <div class="activity" role="status">
+          <span class="activity-dot" aria-hidden="true"></span>
+          <strong id="activity-text" data-copy="connecting">Connecting</strong>
+          <time id="activity-time"></time>
+        </div>
+        <div id="decision" class="cot-scroll" tabindex="0" aria-labelledby="decision-heading">
+          <p id="cot-empty" class="empty" data-copy="awaitDecision">Waiting for the Agent's first decision.</p>
+          <ol id="cot-list" class="cot-list"></ol>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
