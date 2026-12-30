@@ -95,3 +95,38 @@ async def review_inference(
     if code not in {"G", "H"} or not delimiter or not note.strip():
         raise ValueError("Qwen did not return a decision followed by visible evidence")
     return Review(code == "G", note.strip())
+
+
+async def analyze_order(base_url: str, context: dict, timeout: float) -> str:
+    """Describe dependencies in the selected recipe without changing its commands."""
+    prompt = (Path(__file__).parent / "prompts/order_plan.txt").read_text(
+        encoding="utf-8"
+    )
+    async with (
+        asyncio.timeout(timeout),
+        httpx.AsyncClient(trust_env=False, timeout=None) as http,
+    ):
+        response = await http.post(
+            f"{base_url.rstrip('/')}/chat/completions",
+            json={
+                "model": MODEL,
+                "temperature": 0,
+                "max_tokens": 180,
+                "messages": [
+                    {"role": "system", "content": prompt},
+                    {
+                        "role": "user",
+                        "content": json.dumps(context, ensure_ascii=False),
+                    },
+                ],
+            },
+        )
+        response.raise_for_status()
+        try:
+            result = response.json()["choices"][0]
+            note = result["message"]["content"].strip()
+            if not note or result.get("finish_reason") == "length":
+                raise ValueError("Qwen 计划说明为空或被截断")
+            return note
+        except (KeyError, IndexError, TypeError, AttributeError) as exc:
+            raise ValueError("Qwen 计划响应格式错误") from exc

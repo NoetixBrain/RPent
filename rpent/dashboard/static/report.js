@@ -5,6 +5,14 @@ const COPY = {
   en: {
     report: "Execution monitor", diagnostics: "Diagnostics", export: "Export JSON",
     start: "Start replay", restart: "Restart replay", playing: "Replaying…",
+    refreshOrders: "Refresh orders", checking: "Checking orders…", nextOrder: "Start next order",
+    orderActive: id => `Order ${id} is still open. Check the station before resuming.`,
+    orderUncertain: "Submission pending. Refresh to check before retrying.",
+    orderPartial: "Some later orders could not be verified",
+    orderMissing: n => `Missing from store list: ${n}. Check manually.`,
+    orderSynced: t => `Synced ${t}`,
+    orderWaiting: n => `${n} awaiting checks`,
+    waitingOrder: "Waiting for an eligible order", orderQueue: (total, count, next) => `Queue ${total} · Ready ${count}${next ? " · Next " + next.orderId + " · Ordered " + (next.openTime?.slice(5) ?? "") : ""}`,
     startLive: "Start task", stopLive: "Stop task", startObserve: "Review live observation",
     liveSource: { mock: "Simulated VLA", live: "Robot · Execution enabled", observe: "Robot · Read-only observations" },
     stoppingLive: "Stop requested. Waiting for the controller.",
@@ -66,6 +74,14 @@ const COPY = {
   },
   "zh-cn": {
     report: "执行监控", diagnostics: "调试视图", export: "导出 JSON",
+    refreshOrders: "刷新订单", checking: "正在核对订单池…", nextOrder: "开始下一单",
+    orderActive: id => `订单 ${id} 尚未结束，请核对现场状态`,
+    orderUncertain: "提交结果待确认，请刷新核对后再操作",
+    orderPartial: "部分后续订单详情暂不可用",
+    orderMissing: n => `${n} 单从门店列表消失，请核查`,
+    orderSynced: t => `${t} 已同步`,
+    orderWaiting: n => `${n} 单待核验`,
+    waitingOrder: "等待符合制作条件的订单", orderQueue: (total, count, next) => `订单池 ${total} 单 · 待做 ${count} 单${next ? " · 下一单 " + next.orderId + " · " + (next.openTime?.slice(5) ?? "") + " 下单" : ""}`,
     startLive: "开始任务", stopLive: "停止任务", startObserve: "核查实时观测",
     liveSource: { mock: "模拟 VLA 联调", live: "真机 · 动作已启用", observe: "真机 · 只读观测" },
     stoppingLive: "已发出停止请求，等待控制器回执。",
@@ -143,6 +159,8 @@ let frame = $("frame");
 let plan;
 let replay;
 let live;
+let nextOrder;
+let checkingOrders = false;
 let snapshot;
 let report;
 let reportRequest;
@@ -274,7 +292,8 @@ function renderActivity() {
       : snapshot?.task_generation ? copy.restart : copy.start);
   } else if (live) {
     const active = snapshot?.session_state === "running";
-    $("start").disabled = !connected || snapshot?.session_state !== "ready" || submittedGeneration != null;
+    $("start").disabled = !connected || snapshot?.session_state !== "ready" || submittedGeneration != null ||
+      (live.orders_url && (!nextOrder || checkingOrders || live.automatic));
     $("stop-live").disabled = !connected || !active;
   }
 }
@@ -759,6 +778,11 @@ async function refreshReport() {
     const result = await requestJSON(`/api/session/report?generation=${generation}`);
     if (reportRequest !== request) return;
     report = result;
+    if (live?.orders_url && report.live) {
+      setPlan(report.initial_plan);
+      live = report.live;
+      text($("order-title"), live.order_title);
+    }
     showFeedback("");
     renderReport();
     renderActivity();
@@ -781,7 +805,9 @@ async function refreshReport() {
 function applySnapshot(data) {
   const changed = snapshot?.task_generation !== data.task_generation ||
     (data.report_revision ?? -1) < (snapshot?.report_revision ?? -1);
+  const wasReady = snapshot?.session_state === "ready";
   snapshot = data;
+  if (live?.orders_url && !live.automatic && !wasReady && data.session_state === "ready") refreshOrders();
   connected = true;
   if (changed) {
     report = reportRequest = requestedFrame = shownFrame = null;
@@ -811,18 +837,74 @@ function applySnapshot(data) {
   refreshReport();
 }
 
+async function refreshOrders() {
+  if (checkingOrders) return;
+  checkingOrders = true;
+  nextOrder = null;
+  $("queue-refresh").disabled = true;
+  if (!live.automatic) text($("queue-status"), copy.checking);
+  renderActivity();
+  try {
+    if (live.automatic) {
+      const data = await requestJSON("/api/orders/status");
+      const notes = [data.message, data.syncError];
+      if (data.lastSync) notes.push(copy.orderSynced(data.lastSync.slice(11)));
+      if (data.pool?.unchecked) notes.push(copy.orderWaiting(data.pool.unchecked));
+      if (data.pool?.missing) notes.push(copy.orderMissing(data.pool.missing));
+      text($("queue-status"), notes.filter(Boolean).join(" · "));
+    } else {
+      const { orders, next, active, partial, pool } = await requestJSON(`${live.orders_url}?allow_partial=true`);
+      nextOrder = next;
+      const count = orders.filter(row => row.status === "pending").length;
+      const message = active ? copy.orderActive(active) : copy.orderQueue(orders.length, count, next);
+      const notes = [message];
+      if (partial) notes.push(copy.orderPartial);
+      if (pool?.missing) notes.push(copy.orderMissing(pool.missing));
+      text($("queue-status"), notes.join(" · "));
+      const reasons = new Map();
+      for (const { reason } of orders) {
+        if (reason) reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+      }
+      $("queue-status").title = Array.from(reasons, ([reason, total]) => `${reason} × ${total}`).join("\n");
+    }
+  } catch (error) {
+    text($("queue-status"), error.message);
+  } finally {
+    checkingOrders = false;
+    $("queue-refresh").disabled = false;
+    renderActivity();
+  }
+}
+
 async function startTask() {
+  const selected = nextOrder;
   const generation = snapshot.task_generation;
   submittedGeneration = generation;
   showFeedback("");
   renderActivity();
   try {
-    await requestJSON("/api/session/messages", { method: "POST", body: { text: (live ?? replay).start_command } });
+    const command = live?.orders_url ? `/rpent-task ${selected.orderId} ${selected.itemSkuId}` : (live ?? replay).start_command;
+    await requestJSON("/api/session/messages", { method: "POST", body: { text: command } });
+    if (live?.orders_url) {
+      nextOrder = null;
+      text($("queue-status"), copy.running);
+    }
   } catch (error) {
     if (snapshot.task_generation === generation && (replay?.restartable || snapshot.session_state === "ready")) {
       showFeedback(`${copy.startError} ${error.message}`);
     }
     submittedGeneration = null;
+    if (live?.orders_url && selected) {
+      nextOrder = null;
+      text($("queue-status"), copy.orderUncertain);
+      try {
+        const local = await requestJSON(`/api/orders/local?order_id=${encodeURIComponent(selected.orderId)}`);
+        if (local.active) text($("queue-status"), copy.orderActive(local.active));
+        else if (!local.checking) refreshOrders();
+      } catch {
+        // Keep the start button disabled until a fresh order snapshot succeeds.
+      }
+    }
     renderActivity();
   }
 }
@@ -834,6 +916,20 @@ async function stopLive() {
   } catch (error) {
     showFeedback(error.message);
   }
+}
+
+function setPlan(value) {
+  plan = value;
+  tasks.clear();
+  for (const [index, task] of plan.subtasks.entries()) {
+    tasks.set(task.id, {
+      name: task.label ?? task.title,
+      detail: task.completion_condition || (task.label ? task.title : ""),
+      number: index + 1,
+    });
+  }
+  text($("title"), plan.title);
+  document.title = plan.title;
 }
 
 async function boot() {
@@ -865,18 +961,9 @@ async function boot() {
 
   try {
     const config = await requestJSON("/api/commands");
-    plan = config.task_plan;
     replay = config.replay;
     live = config.live;
-    for (const [index, task] of plan.subtasks.entries()) {
-      tasks.set(task.id, {
-        name: task.label ?? task.title,
-        detail: task.completion_condition || (task.label ? task.title : ""),
-        number: index + 1,
-      });
-    }
-    text($("title"), plan.title);
-    document.title = `RPent · ${plan.title}`;
+    setPlan(config.task_plan);
     if (replay) {
       if (replay.marker_playback) text($("overall-unit"), copy.stagesPlayed);
       const clips = replay.agent_review ? copy.continuous : replay.stages
@@ -914,6 +1001,18 @@ async function boot() {
       $("stop-live").hidden = false;
       $("stop-live").addEventListener("click", stopLive);
       text($("order-title"), live.order_title);
+      if (live.orders_url) {
+        $("queue").hidden = false;
+        $("queue-refresh").hidden = live.automatic;
+        $("queue-refresh").addEventListener("click", refreshOrders);
+        $("start").hidden = live.automatic;
+        if (live.mode !== "observe") text($("start"), copy.nextOrder);
+        text($("plan-empty"), copy.waitingOrder);
+        if (live.automatic) {
+          refreshOrders();
+          setInterval(refreshOrders, 2000);
+        }
+      }
     }
     $("view-frame").addEventListener("click", () => selectMedia("frame"));
     $("view-video").addEventListener("click", () => selectMedia("video"));

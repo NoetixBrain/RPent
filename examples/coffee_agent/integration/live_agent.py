@@ -24,6 +24,8 @@ import json
 import math
 import os
 import signal
+import sqlite3
+import sys
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,12 +46,22 @@ from bridge import (
 )
 from fastapi import FastAPI
 from mock_vla import MockVLA
+from order_dashboard import OrderDashboard
+from orders import (
+    DEFAULT_CONFIG,
+    DEFAULT_DB,
+    HERE,
+    Keruyun,
+    Order,
+    OrderQueue,
+    SyncPolicy,
+)
 from PIL import Image
-from qwen_review import MODEL, Review, review_inference
+from qwen_review import MODEL, Review, analyze_order, review_inference
 from tasklist import ReplaySubtask, ReplayTask, load_task
 
 from rpent.dashboard.events import RunStartedEvent, RuntimeStatusEvent, StepRecordEvent
-from rpent.dashboard.execution_report import ReplayReview, ReviewStatus
+from rpent.dashboard.execution_report import PlanningStep, ReplayReview, ReviewStatus
 from rpent.dashboard.server import DashboardServer
 from rpent.dashboard.session import DashboardSessionController
 from rpent.dashboard.state import ClaimedTask, DashboardState
@@ -71,6 +83,8 @@ class LiveServer(DashboardServer):
     def _build_app(self) -> FastAPI:
         app = super()._build_app()
         app.include_router(router_for(self._bridge))
+        if isinstance(self._state, OrderDashboard):
+            app.include_router(self._state.router())
         return app
 
 
@@ -384,6 +398,48 @@ class Supervisor:
         self.state.record_report_finish({"status": "failed", "summary": detail}, False)
         return detail
 
+    async def plan_order(self, opening: PlanningStep) -> None:
+        """Give Qwen the selected steps and publish its operator-facing summary."""
+        context = {
+            "orderId": self.task.id,
+            "itemSkuId": self.run.request["sku"],
+            "tasklistId": self.run.request["template"],
+            "工序": [
+                {"步骤": step.name, "验收": step.checkpoints}
+                for step in self.task.subtasks
+            ],
+        }
+        audit(self.run, "order_selected", **context)
+        self.state.record_planning_step(self.run.number, opening)
+        analysis = asyncio.create_task(
+            analyze_order(self.args.base_url, context, self.args.review_timeout)
+        )
+        try:
+            while not analysis.done():
+                self.check_interruption()
+                await asyncio.sleep(0.1)
+            note = analysis.result()
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            raise LiveFailure(
+                f"Qwen 订单分析失败，未下发技能。{exc or type(exc).__name__}"
+            ) from exc
+        finally:
+            if not analysis.done():
+                analysis.cancel()
+                with suppress(asyncio.CancelledError):
+                    await analysis
+        self.state.record_planning_step(
+            self.run.number,
+            PlanningStep(
+                title="Qwen 工序分析",
+                summary=note,
+                reason=note,
+                narrative=note,
+                evidence=f"商品 {context['itemSkuId']} · {context['tasklistId']}",
+            ),
+        )
+        audit(self.run, "order_analysis", summary=note)
+
     async def run_order(self) -> str | None:
         """Carry out one selected tasklist with isolated run IDs."""
         self.state.begin_planner_session()
@@ -401,11 +457,23 @@ class Supervisor:
                 mode=self.mode,
                 order_id=self.task.id,
             )
-            for step in self.task.planning_steps():
+            steps = self.task.planning_steps()
+            if isinstance(self.state, OrderDashboard):
+                await self.plan_order(steps[0])
+                steps = steps[1:]
+            for step in steps:
                 self.state.record_planning_step(self.run.number, step)
             await self.wait_for_camera()
             self.state.emit(RuntimeStatusEvent("vla", "ready"))
             if self.bridge.execute:
+                if isinstance(self.state, OrderDashboard) and not self.args.mock:
+                    await asyncio.to_thread(
+                        self.state.queue.recheck,
+                        self.task.id,
+                        self.run.request["sku"],
+                        self.run.request["open_time"],
+                    )
+                    self.check_interruption()
                 for subtask in self.task.subtasks:
                     self.current = subtask
                     await self.execute_skill(run_id, subtask)
@@ -426,10 +494,66 @@ class Supervisor:
         return None
 
 
+def run_selected(
+    state: DashboardState,
+    bridge: Bridge,
+    run: ClaimedTask,
+    default_task: ReplayTask,
+    args: argparse.Namespace,
+) -> str | None:
+    """Bind a fresh supervisor and persist success only after the final receipt."""
+    if not isinstance(state, OrderDashboard):
+        return asyncio.run(
+            Supervisor(state, bridge, run, default_task, args).run_order()
+        )
+    order = Order(
+        run.request["task_id"], run.request["sku"], "running", run.request["template"]
+    )
+    success = False
+    try:
+        task = state.queue.task(order)
+        error = asyncio.run(Supervisor(state, bridge, run, task, args).run_order())
+        report = state.execution_report(run.number)
+        success = (
+            error is None
+            and not state.task_finalization_cancelled
+            and report is not None
+            and all(row["status"] == "completed" for row in report["subtasks"])
+        )
+        return error
+    finally:
+        state.finish_order(order, success)
+
+
 def main() -> None:
     """Start a live or mock dashboard using a selected order from tasklist."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", required=True)
+    parser.add_argument("--base-url", default="http://127.0.0.1:18077/v1")
+    parser.add_argument("--keruyun", action="store_true", help="同步客如云订单")
+    parser.add_argument("--keruyun-config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--sku-map", type=Path, default=HERE / "sku_map.json")
+    parser.add_argument("--orders-db", type=Path, default=DEFAULT_DB)
+    parser.add_argument(
+        "--order-window-hours", type=float, default=2, help="滚动查询范围，默认 2 小时"
+    )
+    parser.add_argument(
+        "--order-sync-seconds",
+        type=float,
+        default=5,
+        help="两次订单同步间隔，默认 5 秒",
+    )
+    parser.add_argument(
+        "--order-reconcile-minutes",
+        type=float,
+        default=30,
+        help="完整对账间隔，默认 30 分钟",
+    )
+    parser.add_argument(
+        "--auto-orders", action="store_true", help="空闲时自动领取下一单"
+    )
+    parser.add_argument(
+        "--list-orders", action="store_true", help="同步并查询订单池后退出，不领取"
+    )
     parser.add_argument("--port", type=int, default=44080)
     parser.add_argument("--tasklist", type=Path, default=DEMO / "tasklist.json")
     parser.add_argument("--task-id")
@@ -465,39 +589,72 @@ def main() -> None:
         parser.error("Mock camera assets require RPENT_COFFEE_BUNDLE or --mock-frames")
     if args.mock_fail_skill and not args.mock:
         parser.error("--mock-fail-skill requires mock mode")
+    if args.mock and args.execute:
+        parser.error("--mock and --execute cannot be combined")
+    if args.auto_orders and not (args.mock or args.execute):
+        parser.error("--auto-orders requires mock or live --execute")
+    if (args.keruyun or args.list_orders or args.auto_orders) and args.task_id:
+        parser.error("客如云模式按 SKU 选模板，不能指定 --task-id")
+    mode = "mock" if args.mock else "live" if args.execute else "observe"
+    queue = None
     try:
-        task = load_task(args.tasklist, args.task_id)
-    except (OSError, ValueError) as exc:
+        if args.keruyun or args.list_orders or args.auto_orders:
+            queue = OrderQueue(
+                Keruyun(args.keruyun_config),
+                args.orders_db,
+                mode,
+                args.tasklist,
+                args.sku_map,
+                policy=SyncPolicy(
+                    args.order_window_hours,
+                    args.order_sync_seconds,
+                    args.order_reconcile_minutes,
+                ),
+            )
+            if args.list_orders:
+                sys.stdout.write(
+                    json.dumps(queue.snapshot(), ensure_ascii=False, indent=2) + "\n"
+                )
+                return
+            task = next(iter(queue.templates.values()))
+        else:
+            task = load_task(args.tasklist, args.task_id)
+    except (OSError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
     execute = args.mock or args.execute
     if execute and any(not subtask.instruction for subtask in task.subtasks):
         parser.error("VLA execution requires instruction on every subtask")
-    mode = "mock" if args.mock else "live" if execute else "observe"
     output = args.output_dir / f"{mode}-{datetime.now().astimezone():%Y%m%d-%H%M%S-%f}"
     init_output_dir(output)
     bridge = Bridge(timeout=args.heartbeat_timeout, execute=execute)
-    state = DashboardState(
-        output_dir=output,
-        task_plan=task.dashboard_plan(),
-        dashboard_spec={
-            "task": {
-                "command": "/rpent-task",
-                "usage": "/rpent-task <task_id>",
-                "fields": ({"name": "task_id", "choices": (task.id,)},),
-                "display": task.title.replace("{", "{{").replace("}", "}}"),
-                "output_slug": "{task_id}",
-            },
-            "runtime_components": (
-                {"name": "vla", "label": "VLA 与控制器", "scope": "unique"},
-                {"name": "review", "label": "Qwen 核验", "scope": "unique"},
-            ),
-            "primitives": (),
-            "live": {
-                "mode": mode,
-                "order_title": task.order,
-                "start_command": f"/rpent-task {task.id}",
-            },
+    spec = {
+        "task": {
+            "command": "/rpent-task",
+            "usage": "/rpent-task <task_id>",
+            "fields": ({"name": "task_id", "choices": (task.id,)},),
+            "display": task.title.replace("{", "{{").replace("}", "}}"),
+            "output_slug": "{task_id}",
         },
+        "runtime_components": (
+            {"name": "vla", "label": "VLA 与控制器", "scope": "unique"},
+            {"name": "review", "label": "Qwen 核验", "scope": "unique"},
+        ),
+        "primitives": (),
+        "live": {
+            "mode": mode,
+            "order_title": "等待客如云订单" if queue else task.order,
+            "start_command": f"/rpent-task {task.id}",
+        },
+    }
+    options = {
+        "output_dir": output,
+        "task_plan": task.dashboard_plan(),
+        "dashboard_spec": spec,
+    }
+    state = (
+        OrderDashboard(queue, args.auto_orders, **options)
+        if queue
+        else DashboardState(**options)
     )
     server = LiveServer(
         bridge,
@@ -521,6 +678,8 @@ def main() -> None:
         thread.start()
 
     def shutdown(*_args) -> None:
+        if isinstance(state, OrderDashboard):
+            state.stopped.set()
         bridge.stop("Agent 进程退出")
         state.request_shutdown()
 
@@ -529,16 +688,22 @@ def main() -> None:
     controller = DashboardSessionController(
         state=state,
         start_shared=lambda: ([], {}),
-        run_task=lambda run, _shared: asyncio.run(
-            Supervisor(state, bridge, run, task, args).run_order()
-        ),
+        run_task=lambda run, _shared: run_selected(state, bridge, run, task, args),
     )
+    sync_thread = None
+    if isinstance(state, OrderDashboard):
+        sync_thread = Thread(target=state.poll, name="coffee-order-sync", daemon=True)
+        sync_thread.start()
     try:
         controller.run()
     finally:
+        if isinstance(state, OrderDashboard):
+            state.stopped.set()
         if worker is not None and thread is not None:
             worker.shutdown.set()
             thread.join(timeout=2)
+        if sync_thread is not None:
+            sync_thread.join(timeout=2)
 
 
 if __name__ == "__main__":

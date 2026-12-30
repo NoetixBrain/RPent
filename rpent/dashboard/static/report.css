@@ -35,20 +35,10 @@ time { font: .71rem var(--mono); font-variant-numeric: tabular-nums; }
 .empty { padding: .85rem; }
 
 .topbar { background: #fbfdfd; border-bottom: 1px solid var(--border); }
-.topbar-inner, .brand, .controls { display: flex; align-items: center; }
+.topbar-inner, .queue, .controls { display: flex; align-items: center; }
 .topbar-inner { justify-content: space-between; gap: .75rem; min-height: 56px; padding-block: .48rem; }
-.brand { gap: .57rem; }
-.brand b { font-size: 1.2rem; letter-spacing: -.045em; }
-.brand > span { margin-left: .28rem; padding-left: .76rem; border-left: 1px solid var(--border); color: var(--muted); font-size: .81rem; }
-.brand-mark { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; background: #0b594d; }
-.brand-mark::after {
-  content: "";
-  width: 15px;
-  height: 14px;
-  background: #9eecd2;
-  clip-path: polygon(0 72%, 25% 72%, 25% 49%, 50% 49%, 50% 26%, 75% 26%, 75% 3%, 100% 3%, 100% 33%, 82% 33%, 82% 56%, 58% 56%, 58% 79%, 33% 79%, 33% 100%, 0 100%);
-}
-.controls { flex-wrap: wrap; justify-content: flex-end; gap: .48rem .78rem; font-size: .81rem; }
+.queue { gap: .75rem; color: var(--muted); font-size: .84rem; font-variant-numeric: tabular-nums; flex-wrap: wrap; }
+.controls { margin-left: auto; flex-wrap: wrap; justify-content: flex-end; gap: .48rem .78rem; font-size: .81rem; }
 .connection { display: flex; align-items: center; gap: .44rem; color: var(--muted); white-space: nowrap; }
 .connection::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .connection[data-status="ok"] { color: var(--accent); }

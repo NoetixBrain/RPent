@@ -6,12 +6,15 @@ repo_dir=$(cd -- "$example_dir/../.." && pwd -P)
 demo_dir="$example_dir/demo/coffee-eight-stage-replay"
 
 case "${1:-}" in
-    replay|mock|live) mode="$1"; shift ;;
+    replay|mock|live|orders) mode="$1"; shift ;;
     ""|-h|--*) mode=replay ;;
-    *) printf '用法 ./examples/coffee_agent/start.sh [replay|mock|live] [参数]\n' >&2; exit 2 ;;
+    *) printf '用法 ./examples/coffee_agent/start.sh [replay|mock|live|orders] [参数]\n' >&2; exit 2 ;;
 esac
 
 bundle="${RPENT_COFFEE_BUNDLE:-}"
+if [[ -z "$bundle" && -x "$repo_dir/.rpent/coffee-bundle/run.sh" ]]; then
+    bundle="$repo_dir/.rpent/coffee-bundle"
+fi
 if [[ -n "$bundle" ]]; then
     bundle=$(cd -- "$bundle" && pwd -P)
     export RPENT_COFFEE_BUNDLE="$bundle"
@@ -34,6 +37,7 @@ common=(--base-url "$base_url" --port "$RPENT_DASHBOARD_PORT" --output-dir "$out
         --review-timeout "${RPENT_REVIEW_TIMEOUT_S:-115}")
 
 case "$mode" in
+    orders) exec "$python_bin" "$example_dir/integration/live_agent.py" --list-orders "$@" ;;
     replay) command=("$python_bin" "$demo_dir/replay.py" "${common[@]}") ;;
     mock) command=("$python_bin" "$example_dir/integration/live_agent.py" "${common[@]}" --mock) ;;
     live) command=("$python_bin" "$example_dir/integration/live_agent.py" "${common[@]}") ;;

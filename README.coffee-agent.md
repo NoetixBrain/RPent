@@ -4,6 +4,12 @@
 
 咖啡示例与 VLA 适配器源码位于 [examples/coffee_agent](examples/coffee_agent/)。2026-12-08 的单文件部署包带本地 Qwen、运行时和录像资产，可直接启动，也可为分支源码提供模型和演示数据。
 
+[客如云接单与商品映射](examples/coffee_agent/ORDERS.md) · [Keruyun integration](examples/coffee_agent/ORDERS.en.md)
+
+![咖啡机器人系统架构](examples/coffee_agent/architecture.png)
+
+[查看可缩放的结构图](examples/coffee_agent/architecture.svg)
+
 ## 使用的组件
 
 | 组件 | 用途 |

@@ -85,10 +85,15 @@ class ReplaySpec(ReplaySpecRequired, total=False):
     planning_chars_per_second: float
 
 
-class LiveSpec(TypedDict):
+class LiveSpecRequired(TypedDict):
     mode: Literal["mock", "live", "observe"]
     order_title: str
     start_command: str
+
+
+class LiveSpec(LiveSpecRequired, total=False):
+    orders_url: str
+    automatic: bool
 
 
 class DashboardSpec(DashboardSpecRequired, total=False):

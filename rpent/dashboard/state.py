@@ -607,7 +607,9 @@ class DashboardState:
             return request
         return self._submit_message(text)
 
-    def request_task(self, request: TaskRequest) -> None:
+    def request_task(
+        self, request: TaskRequest, *, live_plan: tuple[TaskPlan, str] | None = None
+    ) -> None:
         """Atomically record the latest desired TaskRun and close old input."""
         with self._condition:
             if self._session_state == "fatal":
@@ -629,6 +631,12 @@ class DashboardState:
                 raise InteractionUnavailableError(
                     "已有 VLA 任务正在运行，请先停止当前任务"
                 )
+            if live_plan is not None:
+                if self._live is None:
+                    raise ValueError("A per-order plan requires a live session")
+                self.task_plan, title = live_plan
+                self._live = {**self._live, "order_title": title}
+                self.dashboard_spec["live"] = self._live
             self._pending_task = dict(request)
             self._control_error = None
             self._control_feedback = []

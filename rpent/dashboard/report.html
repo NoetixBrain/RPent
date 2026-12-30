@@ -3,14 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>RPent · Execution report</title>
+  <title>Execution report</title>
   <link rel="stylesheet" href="/static/report.css?v=__REPORT_ASSET_VERSION__">
   <script type="module" src="/static/report.js?v=__REPORT_ASSET_VERSION__"></script>
 </head>
 <body>
   <header class="topbar">
     <div class="wrap topbar-inner">
-      <div class="brand"><i class="brand-mark" aria-hidden="true"></i><b>RPent</b><span data-copy="report">Execution monitor</span></div>
+      <div id="queue" class="queue" hidden>
+        <span id="queue-status" role="status"></span>
+        <button id="queue-refresh" class="button" type="button" data-copy="refreshOrders">Refresh orders</button>
+      </div>
       <nav class="controls">
         <span id="connection" class="connection" data-status="pending" role="status" data-copy="connecting">Connecting</span>
         <a class="quiet-link" href="/dashboard" data-copy="diagnostics">Diagnostics</a>
